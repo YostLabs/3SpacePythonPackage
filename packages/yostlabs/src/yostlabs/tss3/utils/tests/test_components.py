@@ -44,6 +44,8 @@ class ComponentTest(SensorTest):
         Stream component data until CHECK_UPDATE_RATE_WAIT_DURATION after setting the ODR.
         - Verify no component has unchanging (static) data. Nothing more of the mag: its length includes any fixed
           offset, Ex: of a battery, which an uncalibrated mag may have. The flip judges it without the offset.
+        - Barometer: also verify its pressure changes and is within BARO_PRESSURE_RANGE. The altitude is calculated from
+          it, so a bad pressure gives a meaningless altitude, NaN if it's negative.
         Compare measured update rates to the 1000 ODR true values (within 1% tolerance).
     Flip:
         Set ODR=50 for all components. Read back true set ODR.
@@ -60,10 +62,10 @@ class ComponentTest(SensorTest):
           and each mag's readings through the whole flip (gyro_mag_check, see _check_gyro_mag()).
         A working sensor can pass these wherever it's tested, whatever the field's strength and direction there. Where
         the field is nearly level (Ex: near the equator), the mag only does if not turned about the field's direction.
-    Barometer raise, Barometer lower (if any barometer's data changed in 1000 Hz data):
+    Barometer raise, Barometer lower (if any barometer passed its static check in 1000 Hz data):
         Measure the starting altitude while the sensor is held still. The operator then raises and lowers
         the sensor at least 1 ft, holding it still each time. The operator may pass or fail each stage by hand
-        if detection doesn't trigger.
+        if detection doesn't trigger. Failing by hand records the altitude and pressure at that moment.
 
     Checks are created per component, keyed (component type, id, check name) in self.results.
     """
@@ -85,6 +87,7 @@ class ComponentTest(SensorTest):
     MAG_LARGE_OFFSET = 0.5          # gauss; a fixed offset over this is noted, though it passes: calibration removes it
     GYRO_MAG_MAX_FIT_ERROR = 0.25   # maximum gyro_mag_check fit error, relative to how far the mag readings moved
     GYRO_FLIP_MIN_DEGREES = 120.0   # integrated rotation threshold to count as a flip
+    BARO_PRESSURE_RANGE = (260.0, 1260.0)  # hPa; what the barometer is specified to measure
     BARO_MIN_ALTITUDE_CHANGE = 0.3048  # 1 foot in meters; minimum altitude delta for baro test
     BARO_EMA_ALPHA        = 0.1        # IIR smoothing factor α; higher = faster response, more noise
     BARO_STABLE_THRESHOLD = 0.2        # metres; max EMA range within window to be considered stable
@@ -118,7 +121,8 @@ class ComponentTest(SensorTest):
         self._ids: dict[str, list[int]] = {}    # Component type -> ids, Ex: {"accel": [0, 1]}
         self._odr_set_time: float = None
 
-        # Streamed data. "time": [s], <type>: {id: [values]}, "baro_ema": {id: [smoothed altitudes]}
+        # Streamed data. "time": [s], <type>: {id: [values]}, "baro_ema": {id: [smoothed altitudes]},
+        # "baro_pressure": {id: [hPa]}. "baro" is the altitude
         self._samples: dict = {}
         self._stream_commands = self.STREAM_COMMANDS   # Those _samples are of
         self._flip_samples: dict = {}
@@ -337,17 +341,38 @@ class ComponentTest(SensorTest):
             values = samples[ctype][cid]
             result = self._result(ctype, cid, "static_check")
             error = self._static_error(values)
+            if ctype == "baro":
+                error = self._baro_pressure_error(samples["baro_pressure"][cid], result) or (error and f"altitude: {error}")
             if error is not None:
                 result.failed(error)
                 continue
             result.passed()
 
+    def _baro_pressure_error(self, pressures: list[float], result: TestResult) -> str | None:
+        """What's wrong with the barometer's pressure, or None. Records its range in result"""
+        low, high = self.BARO_PRESSURE_RANGE
+        result.add_criteria("min_pressure_hpa", low)
+        result.add_criteria("max_pressure_hpa", high)
+        if (error := self._static_error(pressures)) is not None:
+            return f"pressure: {error}"
+        result.add_measurement("lowest_pressure_hpa", min(pressures))
+        result.add_measurement("highest_pressure_hpa", max(pressures))
+        bad = next((p for p in pressures if not low <= p <= high), None)
+        if bad is not None:
+            return (f"pressure out of range: read {bad:.2f} hPa, the barometer measures {low:g} to {high:g} hPa. "
+                    f"The altitude calculated from it is meaningless")
+        return None
+
     @staticmethod
     def _static_error(values: list) -> str | None:
-        """Why the values show no variation, or None if they vary"""
+        """Why the values aren't varying numbers, or None if they are"""
         if len(values) < 2:
             return "insufficient samples"
         as_list = lambda v: v if isinstance(v, (list, tuple)) else [v]
+        # NaN never differs from anything, itself included, so it would read as identical below
+        invalid = next((v for v in values if not all(math.isfinite(x) for x in as_list(v))), None)
+        if invalid is not None:
+            return f"not a valid number: {invalid}"
         first = as_list(values[0])
         if any(abs(a - b) > 1e-9 for v in values[1:] for a, b in zip(as_list(v), first)):
             return None
@@ -537,7 +562,7 @@ class ComponentTest(SensorTest):
     def _keep_last_baro_window(self):
         """Drops older samples, so the next stage judges stability on new data only"""
         for bid in self._ids["baro"]:
-            for key in ("baro", "baro_ema"):
+            for key in ("baro", "baro_ema", "baro_pressure"):
                 self._samples[key][bid] = self._samples[key][bid][-self.BARO_WINDOW_SAMPLES:]
 
     def _set_high_altitude(self, result: TestResult, high_altitude: float):
@@ -545,8 +570,15 @@ class ComponentTest(SensorTest):
         result.add_criteria("low_altitude_threshold", high_altitude - self.BARO_MIN_ALTITUDE_CHANGE)
 
     def _fail_baro(self):
+        """Fails the altitude checks by the operator's choice, recording what each barometer read then"""
         for bid in self._ids["baro"]:
-            self._result("baro", bid, "altitude").failed("Failed by the operator.")
+            result = self._result("baro", bid, "altitude").failed("Failed by the operator.")
+            # Nothing to record if failed before the first sample
+            if self._samples["baro_ema"][bid]:
+                altitude = self._baro_altitude(bid)   # Smoothed, as it's judged
+                # NaN if the pressure went bad since the static check: as text, since JSON has no NaN
+                result.add_measurement("altitude_when_failed", altitude if math.isfinite(altitude) else str(altitude))
+                result.add_measurement("pressure_when_failed_hpa", self._samples["baro_pressure"][bid][-1])
         self._baro_active = False
         self.stop_streaming()
 
@@ -560,8 +592,10 @@ class ComponentTest(SensorTest):
         self._stream_commands = stream_commands or self.STREAM_COMMANDS
         self._samples = {"time": []} | {ctype: {cid: [] for cid in ids} for ctype, ids in self._ids.items()}
         self._samples["baro_ema"] = {cid: [] for cid in self._ids["baro"]}
+        self._samples["baro_pressure"] = {cid: [] for cid in self._ids["baro"]}
         commands = [(StreamableCommands.GetTimestamp, None)] + \
-                   [(self._stream_commands[ctype], cid) for ctype, cid in self._components()]
+                   [(self._stream_commands[ctype], cid) for ctype, cid in self._components()] + \
+                   [(StreamableCommands.GetBarometerPressureById, cid) for cid in self._ids["baro"]]
         self.start_streaming(commands, self._on_streaming_data, hz=self.STREAMING_HZ)
 
     def _on_streaming_data(self, status: ThreespaceStreamingStatus, user_data: Any = None):
@@ -578,6 +612,7 @@ class ComponentTest(SensorTest):
             ema = value if (prev is None or value is None) else self.BARO_EMA_ALPHA * value + (1 - self.BARO_EMA_ALPHA) * prev
             self._baro_ema_state[cid] = ema
             self._samples["baro_ema"][cid].append(ema)
+            self._samples["baro_pressure"][cid].append(manager.get_value(StreamableCommands.GetBarometerPressureById, cid))
 
 if __name__ == "__main__":
     import json
