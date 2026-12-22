@@ -16,7 +16,9 @@ class InterfaceTest(SensorTest, abstract=True):
 
     1. Connect: a second ThreespaceSensor over that connection, while the test's own stays open. The sensor answers both
        from one protocol buffer, so their commands may interleave but never overlap: both are only used here, in turn.
-    2. Serial number: the second connection's matches the test's own.
+       One that can't be made, or reaches another sensor, is closed, and another asked for: several sensors can be
+       around, their names not telling which is which. Only the operator fails it, by giving no connection.
+    2. Serial number: records the second connection's, the same as the test's own.
 
     When the test's own connection is over that interface already (see ThreespaceComClass.interface), both checks pass
     without asking for another: a port can't be opened twice. So do they when it's over one of same_module: that module
@@ -52,33 +54,36 @@ class InterfaceTest(SensorTest, abstract=True):
         if self._checked_through is not None:
             self.check().add_measurement("checked_through", through).passed(self._checked_through)
             return
-        com = yield Connect(f"Connect to the sensor over {self.name}.", self.interface)
-        if com is None:
-            self.check().failed(f"Failed by the operator: the sensor wasn't found over {self.name}.")
-            return
-        self.check().add_measurement("connection", com.name)
-        yield Busy(f"Connecting over {self.name}...")   # Shown while connecting blocks
-        start = time.perf_counter()
-        try:
-            self._other = ThreespaceSensor(com)
-        except Exception as e:   # Whatever the com class raises, Ex: a timeout, or a failed pairing
-            logger.warning("Could not connect over %s", self.name, exc_info=True)
-            self.check().failed(f"Could not connect over {self.name}: {e}")
-            return
-        self.check().add_measurement("connect_time_s", round(time.perf_counter() - start, 2)).passed()
+        text = f"Connect to the sensor over {self.name}."
+        problem = f"The sensor wasn't found over {self.name}."   # Why the last connection picked wasn't it
+        while (com := (yield Connect(text, self.interface))) is not None:
+            yield Busy(f"Connecting to {com.name}...")   # Shown while connecting blocks
+            start = time.perf_counter()
+            try:
+                other = ThreespaceSensor(com)
+            except Exception as e:   # Whatever the com class raises, Ex: a timeout, or a failed pairing
+                logger.warning("Could not connect to %s", com.name, exc_info=True)
+                problem = f"Could not connect to {com.name}: {e}"
+            else:
+                if other.serial_number == self.sensor.serial_number:
+                    self._other = other
+                    self.check().add_measurement("connection", com.name)
+                    self.check().add_measurement("connect_time_s", round(time.perf_counter() - start, 2)).passed()
+                    return
+                problem = (f"{com.name} is another sensor: {other.serial_number:016X}, "
+                           f"expected {self.sensor.serial_number:016X}.")
+            com.close()
+            text = f"{problem}\n\nPick another to connect to the sensor over {self.name}, or try again."
+        self.check().failed(f"Failed by the operator. {problem}")
 
     @step("Serial number")
     def serial_number(self):
         if self._checked_through is not None:
             self.check().passed(self._checked_through)
             return
-        expected = f"{self.sensor.serial_number:016X}"
-        found = f"{self._other.serial_number:016X}"
-        self.check().add_measurement("serial_number", found).add_criteria("serial_number", expected)
-        if found == expected:
-            self.check().passed()
-        else:
-            self.check().failed(f"Reached another sensor over {self.name}: {found}, expected {expected}.")
+        # They match: connect() only ends with the same sensor, or fails
+        self.check().add_measurement("serial_number", f"{self._other.serial_number:016X}")
+        self.check().add_criteria("serial_number", f"{self.sensor.serial_number:016X}").passed()
 
     def cleanup(self):
         if self._other is not None:
