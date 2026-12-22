@@ -42,8 +42,8 @@ class ComponentTest(SensorTest):
     1000 Hz data:
         Set ODR=1000 for all components. Record any errors. Read back true set ODR.
         Stream component data until CHECK_UPDATE_RATE_WAIT_DURATION after setting the ODR.
-        - Verify no component has unchanging (static) data.
-        - Mag: additionally verify average vector length is not near 0.
+        - Verify no component has unchanging (static) data. Nothing more of the mag: its length includes any fixed
+          offset, Ex: of a battery, which an uncalibrated mag may have. The flip judges it without the offset.
         Compare measured update rates to the 1000 ODR true values (within 1% tolerance).
     Flip:
         Set ODR=50 for all components. Read back true set ODR.
@@ -52,12 +52,14 @@ class ComponentTest(SensorTest):
         Compare measured update rates to the 50 ODR true values (within 1% tolerance).
         Analyze flip data per component:
         - Accel: verify gravity vector direction reversed.
-        - Mag: verify its reading changed by at least MAG_MIN_FIELD_CHANGE. The change between the first and last
-          readings cancels any fixed offset, Ex: of a battery in the case, which turns with the sensor.
+        - Mag: verify half the change in its reading is within what the Earth's field gives (MAG_MIN_FIELD_CHANGE to
+          MAG_MAX_FIELD_CHANGE). The change between the first and last readings cancels any fixed offset, Ex: of a
+          battery in the case, which turns with the sensor. A large offset passes, with a message noting it.
         - Gyro: verify integrated rotation >= 120 degrees (gyro in rad/s),
           and that it predicts the change in each accel's direction (gyro_accel_check),
           and each mag's readings through the whole flip (gyro_mag_check, see _check_gyro_mag()).
-        None of these depend on where the sensor is tested: the field's strength and direction there.
+        A working sensor can pass these wherever it's tested, whatever the field's strength and direction there. Where
+        the field is nearly level (Ex: near the equator), the mag only does if not turned about the field's direction.
     Barometer raise, Barometer lower (if any barometer's data changed in 1000 Hz data):
         Measure the starting altitude while the sensor is held still. The operator then raises and lowers
         the sensor at least 1 ft, holding it still each time. The operator may pass or fail each stage by hand
@@ -75,10 +77,12 @@ class ComponentTest(SensorTest):
     CHECK_UPDATE_RATE_WAIT_DURATION = 3.0    # seconds to wait before checking update rate (gives time for it to update, including settling time)
     UPDATE_RATE_TOLERANCE = 0.01    # 1% tolerance for update rate vs true ODR
     GYRO_ACCEL_DOT_THRESHOLD = 0.5  # minimum acceptable dot product for gyro-accel cross-check
-    MAG_MIN_LENGTH = 0.21           # minimum acceptable average mag vector magnitude
-    # Minimum half the change in the mag reading over the flip, in gauss: the part of the Earth's field the flip turned
-    # around. Far above noise, and below that part anywhere unless the flip turns the sensor about the field's direction
-    MAG_MIN_FIELD_CHANGE = 0.05
+    # Limits of half the change in the mag reading over the flip, in gauss: the part of the Earth's field the flip turned
+    # around, which is all of it unless the sensor is turned partly about the field's direction. The field is about 0.22
+    # to 0.67 gauss, depending on the place
+    MAG_MIN_FIELD_CHANGE = 0.2
+    MAG_MAX_FIELD_CHANGE = 0.75
+    MAG_LARGE_OFFSET = 0.5          # gauss; a fixed offset over this is noted, though it passes: calibration removes it
     GYRO_MAG_MAX_FIT_ERROR = 0.25   # maximum gyro_mag_check fit error, relative to how far the mag readings moved
     GYRO_FLIP_MIN_DEGREES = 120.0   # integrated rotation threshold to count as a flip
     BARO_MIN_ALTITUDE_CHANGE = 0.3048  # 1 foot in meters; minimum altitude delta for baro test
@@ -336,13 +340,6 @@ class ComponentTest(SensorTest):
             if error is not None:
                 result.failed(error)
                 continue
-            if ctype == "mag":
-                mag_len = sum(vec_len(v) for v in values) / len(values)
-                result.add_measurement("avg_length", mag_len)
-                result.add_criteria("min_length", self.MAG_MIN_LENGTH)
-                if mag_len < self.MAG_MIN_LENGTH:
-                    result.failed(f"Average magnitude {mag_len} below minimum {self.MAG_MIN_LENGTH}.")
-                    continue
             result.passed()
 
     @staticmethod
@@ -377,8 +374,8 @@ class ComponentTest(SensorTest):
             result.set_status(TestStatus.PASS if direction_changed else TestStatus.FAIL)
 
     def _analyze_mag_field_change(self):
-        """The mag reading must change by at least MAG_MIN_FIELD_CHANGE. The first and last readings are each the
-        field plus the same fixed offset, so their difference is the field's change alone"""
+        """Half the change in the mag reading must be within what the Earth's field gives. The first and last readings
+        are each the field plus the same fixed offset, so their difference is the field's change alone"""
         for cid in self._ids["mag"]:
             values = [v for v in self._flip_samples["mag"][cid] if v is not None]
             result = self._result("mag", cid, "field_change")
@@ -391,13 +388,23 @@ class ComponentTest(SensorTest):
             result.add_measurement("reading_final", final)
             result.add_measurement("half_change", half_change)
             # About the fixed offset, give or take the field along the axis the sensor was turned about
-            result.add_measurement("reading_midpoint", [(a + b) / 2 for a, b in zip(initial, final)])
+            midpoint = [(a + b) / 2 for a, b in zip(initial, final)]
+            offset = vec_len(midpoint)
+            result.add_measurement("reading_midpoint", midpoint)
+            result.add_measurement("offset_length", offset)
             result.add_criteria("min_half_change", self.MAG_MIN_FIELD_CHANGE)
+            result.add_criteria("max_half_change", self.MAG_MAX_FIELD_CHANGE)
             if half_change < self.MAG_MIN_FIELD_CHANGE:
-                result.failed("The reading barely changed. If the mag works, flip it about a different axis: turning "
+                result.failed("The reading changed too little. If the mag works, flip it about a different axis: turning "
                               "it about the Earth's field's direction doesn't change the field it reads.")
-                continue
-            result.passed()
+            elif half_change > self.MAG_MAX_FIELD_CHANGE:
+                result.failed("The reading changed more than the Earth's field can change it. If the mag works, flip it "
+                              "away from magnets and large pieces of metal.")
+            elif offset > self.MAG_LARGE_OFFSET:
+                result.passed(f"Passed, with a large fixed offset ({offset:.2f} gauss): something magnetic may be near "
+                              f"the mag. Calibration removes it.")
+            else:
+                result.passed()
 
     def _analyze_gyro_flip(self):
         principal_axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
