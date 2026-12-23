@@ -27,8 +27,9 @@ class RTCTest(SensorTest):
        off its power (power_hold_state 0), a sensor on its battery turns off by itself; one on its
        power (over USB, or wirelessly while on its charger) once the operator unplugs it or takes it
        off its charger. Verify the sensor did turn off, and that its datetime increased by
-       approximately the time it was off. While waiting, the operator can fail the step if the app
-       never notices.
+       approximately the time it was off. If the first time it gives isn't a valid date, it has
+       VALID_TIME_TIMEOUT_S to give one, and passing comes with a warning. While waiting, the operator
+       can fail the step if the app never notices.
     """
 
     id = "rtc"
@@ -42,6 +43,7 @@ class RTCTest(SensorTest):
     TIME_CHANGE_TEST_DURATION = 1.0  # Seconds
     POWER_OFF_TIME = 1.0             # Seconds. Long enough for the board's capacitors not to keep the clock running
     POWER_LOSS_TOLERANCE_S = 2.0     # The sensor's time is in whole seconds, read twice
+    VALID_TIME_TIMEOUT_S = 2.0       # After turning back on. Some firmware shows no valid time until the clock's next tick
     RTC_SOURCE = 3                   # Of the rtc_source setting
 
     @step("RTC present")
@@ -79,7 +81,7 @@ class RTCTest(SensorTest):
 
         end = self.sensor.getDateTime().data
         elapsed = time.perf_counter() - set_at
-        delta = _datetime_to_seconds(end) - _datetime_to_seconds(set_time)
+        delta = _seconds_between(set_time, end)
 
         result = self.check()
         result.add_measurement("initial_time", initial_time)
@@ -94,7 +96,9 @@ class RTCTest(SensorTest):
             warning = ("Warning: the sensor didn't show the new time right after it was set. This is a known firmware "
                        "issue: its firmware needs fixing.")
             logger.warning("%s Set %s, read back %s", warning, set_time, initial_readback)
-        if self.TIME_CHANGE_TEST_DURATION <= delta <= elapsed + 1:   # Whole seconds, so allow 1 s of rounding
+        if delta is None:
+            result.failed(f"The sensor's time isn't a valid date: {end}")
+        elif self.TIME_CHANGE_TEST_DURATION <= delta <= elapsed + 1:   # Whole seconds, so allow 1 s of rounding
             result.passed(warning)
         else:
             result.failed(f"Sensor time is {delta:.2f}s after the time it was set to, expected ~{elapsed:.2f}s.")
@@ -152,12 +156,17 @@ class RTCTest(SensorTest):
         if self.sensor.has_setting("utc_offset"):
             self.change_settings(utc_offset=0)
 
-        after = self.sensor.getDateTime().data
         uptime_after = self.sensor.getTimestamp().data
+        initial_readback = after = self.sensor.getDateTime().data
+        deadline = time.perf_counter() + self.VALID_TIME_TIMEOUT_S
+        while not _is_valid(after) and time.perf_counter() < deadline:
+            yield Busy("Waiting for the sensor to show a valid time.")
+            after = self.sensor.getDateTime().data
         elapsed = time.perf_counter() - start
-        time_diff = _datetime_to_seconds(after) - _datetime_to_seconds(before)
+        time_diff = _seconds_between(before, after)
 
         result.add_measurement("datetime_before", before)
+        result.add_measurement("initial_readback", initial_readback)
         result.add_measurement("datetime_after", after)
         result.add_measurement("time_diff_s", time_diff)
         result.add_measurement("uptime_before", uptime_before)
@@ -166,8 +175,15 @@ class RTCTest(SensorTest):
         result.add_criteria("time_tolerance_s", self.POWER_LOSS_TOLERANCE_S)
         if uptime_after >= uptime_before:
             result.failed("Sensor stayed on, so the coin cell wasn't tested.")
+        elif time_diff is None:
+            result.failed(f"The sensor's time isn't a valid date: {before} before it had no power, {after} after.")
         elif abs(time_diff - elapsed) > self.POWER_LOSS_TOLERANCE_S:
             result.failed(f"Sensor time changed by {time_diff:.2f}s while it had no power, expected ~{elapsed:.2f}s.")
+        elif not _is_valid(initial_readback):
+            warning = ("Warning: the sensor didn't show a valid time right after it was turned back on. This is a known "
+                       "firmware issue: its firmware needs fixing.")
+            logger.warning("%s Read %s", warning, initial_readback)
+            result.passed(warning)
         else:
             result.passed()
 
@@ -176,10 +192,19 @@ def _datetime_to_list(dt: datetime.datetime) -> list[int]:
     """[year, month, day, hour, minute, second], like the sensor's datetime"""
     return [dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second]
 
-def _datetime_to_seconds(dt: list[int]) -> float:
-    """Convert a [year, month, day, hour, minute, second] list to a POSIX timestamp."""
-    year, month, day, hour, minute, second = dt
-    return datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc).timestamp()
+def _seconds_between(start: list[int], end: list[int]) -> float | None:
+    """From one [year, month, day, hour, minute, second] to another. None if either isn't a valid date and time"""
+    if not (_is_valid(start) and _is_valid(end)):
+        return None
+    return (datetime.datetime(*end) - datetime.datetime(*start)).total_seconds()
+
+def _is_valid(dt: list[int]) -> bool:
+    """Whether the sensor's datetime exists. Ex: not year 65535, which it can give before it has read its clock"""
+    try:
+        datetime.datetime(*dt)
+    except ValueError:
+        return False
+    return True
 
 if __name__ == "__main__":
     main(RTCTest)
