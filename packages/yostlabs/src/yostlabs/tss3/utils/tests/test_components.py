@@ -21,7 +21,7 @@ from yostlabs.tss3.utils.tests.base import SensorTest, ALL_SENSORS, TestKind, Te
 from yostlabs.tss3.utils.tests.cli import main
 from yostlabs.tss3.utils.streaming import ThreespaceStreamingManager, ThreespaceStreamingStatus
 from yostlabs.tss3.api import ThreespaceSensor, StreamableCommands
-from yostlabs.tss3.errors import SettingError
+from yostlabs.tss3.errors import SensorConnectionError, SettingError
 import numpy as np
 
 from yostlabs.math.vector import vec_len, vec_dot, vec_normalize
@@ -36,6 +36,11 @@ class ComponentTest(SensorTest):
     """
     Tests the data components of the sensor (Accel, Gyro, Mag, Barometer).
 
+    CPU speed:
+        Make sure the CPU runs at MIN_CPU_SPEED_MHZ or more, which the 1000 Hz data needs. If it doesn't, cpu_speed is
+        raised and the sensor rebooted, as it only takes effect then, and given REBOOT_SETTLE_S to settle. First, as
+        rebooting loses every uncommitted setting. The sensor saves cpu_speed by itself when written, so like any other
+        setting it's restored when the test ends, though it goes on at the higher speed until its next reboot.
     Detect components:
         readValidComponents(). If expected_components supplied, compare and record pass/fail.
         Continue testing all detected components regardless.
@@ -76,6 +81,11 @@ class ComponentTest(SensorTest):
     variants = ALL_SENSORS
     kind = TestKind.FUNCTIONAL
 
+    MIN_CPU_SPEED_MHZ = 96          # Slower may not keep up with every component at 1000 Hz
+    RECONNECT_TIMEOUT_S = 25.0      # After rebooting. Over Bluetooth it waits for the sensor to advertise again, and may pair
+    # After rebooting. The computer may open the SD card, which slows the sensor's data down until it's done, and the
+    # barometer reads 0 for its first ~400 ms
+    REBOOT_SETTLE_S = 2.0
     CHECK_UPDATE_RATE_WAIT_DURATION = 3.0    # seconds to wait before checking update rate (gives time for it to update, including settling time)
     UPDATE_RATE_TOLERANCE = 0.01    # 1% tolerance for update rate vs true ODR
     GYRO_ACCEL_DOT_THRESHOLD = 0.5  # minimum acceptable dot product for gyro-accel cross-check
@@ -132,6 +142,31 @@ class ComponentTest(SensorTest):
     # ------------------------------------------------------------------
     # Steps
     # ------------------------------------------------------------------
+
+    @step("CPU speed")
+    def cpu_speed(self):
+        # Here, or the battery test would be registered, so run, before this one
+        from yostlabs.tss3.utils.tests.test_battery import on_charger
+        result = self.check().add_criteria("min_mhz", self.MIN_CPU_SPEED_MHZ)
+        speed = self.sensor.readCpuSpeedCur()   # What it runs at: a change to cpu_speed waits for a reboot
+        if speed < self.MIN_CPU_SPEED_MHZ:
+            result.add_measurement("original_mhz", speed)
+            # Off its power, a software reset doesn't turn it back on
+            while self.sensor.com.interface is not None and not on_charger(self.sensor):
+                if (yield Busy("The sensor needs to reboot at a higher CPU speed. Put it on its charger, or plug it in.",
+                               actions=("Fail",))) == "Fail":
+                    result.failed("Failed by the operator: the sensor wasn't put on its power to reboot.")
+                    return
+            self.change_settings(cpu_speed=self.MIN_CPU_SPEED_MHZ)
+            yield Busy("Rebooting the sensor at a higher CPU speed.")   # Shown while rebooting and reconnecting block
+            self._reboot()
+            yield from self.wait(self.REBOOT_SETTLE_S, "Waiting for the sensor to settle after rebooting.")
+            speed = self.sensor.readCpuSpeedCur()
+        result.add_measurement("speed_mhz", speed)
+        if speed < self.MIN_CPU_SPEED_MHZ:
+            result.failed("The CPU speed is still too low after rebooting.")
+            return
+        result.passed()
 
     @step("Detect components")
     def valid_components(self):
@@ -271,6 +306,22 @@ class ComponentTest(SensorTest):
     def _make_component_checks(self, ctype: str, cid: int):
         for check_name in self.COMPONENT_CHECKS + (self.TYPE_CHECKS[ctype],):
             self.results[(ctype, cid, check_name)] = TestResult(self.id, f"{ctype}.{check_name}", components=[f"{ctype}:{cid}"])
+
+    # ------------------------------------------------------------------
+    # Rebooting
+    # ------------------------------------------------------------------
+
+    def _reboot(self):
+        """Reboots the sensor and reconnects to it. Raises SensorConnectionError, ending the session, if it doesn't come back"""
+        manager = self.streaming_manager
+        if not manager.pause(self):
+            raise RuntimeError("The sensor can't be rebooted while its streaming is locked")
+        try:
+            self.sensor.softwareReset(timeout=self.RECONNECT_TIMEOUT_S)
+        except SensorConnectionError:
+            self.stop_session = True   # The sensor is gone, so no later test can run
+            raise
+        manager.resume(self)   # Writes the streaming settings again, which rebooting lost
 
     # ------------------------------------------------------------------
     # Data rates
